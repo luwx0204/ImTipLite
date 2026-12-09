@@ -130,11 +130,9 @@ fn wstr(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 fn now() -> f64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+    // 截止时间只需进程内相对时间, 单调时钟避免每轮读取墙上时钟。
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
 }
 
 // ---- 配置(前端可读写) ----
@@ -215,12 +213,18 @@ const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x26200A;
 
 fn dbg(s: &str) {
     // 仅在设置了 IMTIP_DEBUG 环境变量时才写日志, 避免平时产生日志文件
-    if std::env::var_os("IMTIP_DEBUG").is_none() { return; }
+    if !debug_enabled() { return; }
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true)
         .open(std::env::temp_dir().join("imtip_dbg.log")) {
         let _ = writeln!(f, "{} {}", now(), s);
     }
+}
+
+fn debug_enabled() -> bool {
+    // 调试开关只在进程内读取一次, 关闭时调用点也不构造格式化字符串。
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("IMTIP_DEBUG").is_some())
 }
 
 /// 诊断: 把提示条位图(预乘 BGRA)合成到白底, 写成 24bpp BMP, 便于检视边缘抗锯齿。
@@ -257,7 +261,7 @@ unsafe fn dump_bmp_name(w: i32, h: i32, px: *const u8, name: &str) {
     }
     let p = std::env::temp_dir().join(name);
     let _ = std::fs::write(&p, &out);
-    dbg(&format!("dumped {}x{} -> {:?}", w, h, p));
+    if debug_enabled() { dbg(&format!("dumped {}x{} -> {:?}", w, h, p)); }
 }
 
 fn parse_color(s: &str, fb: (u8, u8, u8)) -> (u8, u8, u8) {
@@ -271,8 +275,7 @@ fn parse_color(s: &str, fb: (u8, u8, u8)) -> (u8, u8, u8) {
 }
 
 // ---- 检测 ----
-unsafe fn ime_control(hwnd: isize, cmd: WPARAM) -> Option<usize> {
-    let ime = ImmGetDefaultIMEWnd(hwnd);
+unsafe fn ime_control(ime: isize, cmd: WPARAM) -> Option<usize> {
     if ime == 0 {
         return None;
     }
@@ -285,8 +288,10 @@ unsafe fn lang_id_of(hwnd: isize) -> u32 {
     (GetKeyboardLayout(tid) as u32) & 0xFFFF
 }
 unsafe fn detect_state(focus: isize) -> Option<(bool, i32, u32, u32)> {
-    let opened = ime_control(focus, IMC_GETOPENSTATUS);
-    let conv = ime_control(focus, IMC_GETCONVERSIONMODE);
+    // 同一焦点的两项 IMM 查询共用默认 IME 窗口句柄。
+    let ime = ImmGetDefaultIMEWnd(focus);
+    let opened = ime_control(ime, IMC_GETOPENSTATUS);
+    let conv = ime_control(ime, IMC_GETCONVERSIONMODE);
     if opened.is_none() && conv.is_none() { return None; }
     let lang = lang_id_of(focus);
     let mut opened = opened.unwrap_or(0) != 0;
@@ -311,8 +316,8 @@ unsafe fn detect_state(focus: isize) -> Option<(bool, i32, u32, u32)> {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
         let sig = ((opened as u64) << 40) | ((is_cn as u64) << 39) | ((symbol as u64) << 32) | (lang as u64 & 0xFFFF) | ((conv as u64 & 0xFFFF) << 48);
         if LAST.swap(sig, Ordering::Relaxed) != sig {
-            dbg(&format!("state: focus=0x{:x} opened={} conv=0x{:x} lang=0x{:x} -> is_cn={} symbol={}",
-                focus as usize, opened, conv, lang, is_cn, symbol));
+            if debug_enabled() { dbg(&format!("state: focus=0x{:x} opened={} conv=0x{:x} lang=0x{:x} -> is_cn={} symbol={}",
+                focus as usize, opened, conv, lang, is_cn, symbol)); }
         }
     }
     Some((is_cn, symbol, lang, conv))
@@ -397,6 +402,10 @@ struct App {
     tray_icon: isize,
     timer_interval: u32,
     cfg: Arc<Mutex<Config>>,
+    // 轮询复用配置快照, 稳态比较只借用共享值而不克隆字符串。
+    poll_cfg_cache: Option<Config>,
+    // 按光标所在显示器缓存 DPI, 移到另一屏时再查询对应缩放。
+    dpi_cache: Option<(isize, f64)>,
     // 上次实际应用的设置快照: 用 PartialEq 精确检测外观/位置变化
     last_render_cfg: Option<Config>,
     // 按键触发的全局悬停窗口: 触发点 + 到期时间(期间无光标窗口也保持显示)
@@ -421,6 +430,7 @@ impl App {
             mem_dc: 0, mem_bmp: 0, mem_w: 0, mem_h: 0,
             dib_px: std::ptr::null_mut(),
             hinst, tray_added: false, tray_icon: 0, timer_interval: 0, cfg,
+            poll_cfg_cache: None, dpi_cache: None,
             last_render_cfg: None,
             force_until: 0.0, force_pos: (0, 0), pending_until: 0.0, no_caret_since: 0.0,
             pending_key: None, pending_count: 0,
@@ -483,10 +493,20 @@ impl App {
         self.tip_hwnd = CreateWindowExW(ex, cls.as_ptr(), std::ptr::null(), WS_POPUP, 0,0,10,10, 0,0, self.hinst as HINSTANCE, std::ptr::null());
         // 逐像素 alpha 模式由 UpdateLayeredWindow 驱动, 不调用 SetLayeredWindowAttributes
     }
-    unsafe fn dpi_scale(&self) -> f64 {
+    unsafe fn dpi_scale(&mut self, x: i32, y: i32) -> f64 {
+        // 按光标所在显示器缓存缩放值: 取值口径与原实现一致(屏幕 DC 的 LOGPIXELSX,
+        // 即系统 DPI), 只是同一块屏内不再每次显示都 GetDC 查询, 移到另一块屏才重查。
+        // (不用 GetDpiForMonitor: 会引入 shcore 静态依赖, Win8.1 以下加载失败,
+        //  且逐屏 DPI 与原系统 DPI 口径不同, 属于行为变化。)
+        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST as u32);
+        if let Some((cached_mon, scale)) = self.dpi_cache {
+            if cached_mon == mon { return scale; }
+        }
+        let mut scale = 1.0;
         let hdc = GetDC(0);
-        if hdc != 0 { let dpi = GetDeviceCaps(hdc, LOGPIXELSX as i32); ReleaseDC(0, hdc); if dpi > 0 { return dpi as f64 / 96.0; } }
-        1.0
+        if hdc != 0 { let dpi = GetDeviceCaps(hdc, LOGPIXELSX as i32); ReleaseDC(0, hdc); if dpi > 0 { scale = dpi as f64 / 96.0; } }
+        self.dpi_cache = Some((mon, scale));
+        scale
     }
     unsafe fn show_tip(&mut self, caret: (i32,i32,i32), cells: Vec<(String,(u8,u8,u8))>, cfg: &Config) {
         self.ensure_tip(cfg.alpha);
@@ -497,7 +517,7 @@ impl App {
             self.hide_tip();
             return;
         }
-        let scale = self.dpi_scale();
+        let scale = self.dpi_scale(caret.0, caret.1);
         let pad = (4.0*scale).round() as i32;
         let cell = (cfg.cell_w as f64 * scale).round() as i32;
         let h = (cfg.height as f64 * scale).round() as i32;
@@ -532,9 +552,9 @@ impl App {
         self.draw_cells = cells;
         self.draw_w = w;
         self.draw_h = h;
-        dbg(&format!("show_tip cells={:?} {}x{} size_changed={} content_changed={} cfg_changed={} painted={}",
+        if debug_enabled() { dbg(&format!("show_tip cells={:?} {}x{} size_changed={} content_changed={} cfg_changed={} painted={}",
             self.draw_cells.iter().map(|c| c.0.clone()).collect::<Vec<_>>(), w, h,
-            size_changed, content_changed, cfg_changed, self.painted));
+            size_changed, content_changed, cfg_changed, self.painted)); }
         SetWindowPos(self.tip_hwnd, -1, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         if size_changed || content_changed || cfg_changed || !self.painted {
             if !self.render(w, h, cfg) {
@@ -574,13 +594,14 @@ impl App {
         }
         if self.dib_px.is_null() { return false; }
         // 与设置页预览共用同一光栅化函数, 确保两者完全一致
-        let cells = self.draw_cells.clone();
-        dbg(&format!("render cells={:?} {}x{}", cells.iter().map(|c| c.0.clone()).collect::<Vec<_>>(), w, h));
-        if let Some(buf) = rasterize_tip(w, h, cfg, &cells) {
+        // 栅格化仅读取已缓存字形, 避免每次重绘复制字符串及颜色向量。
+        let cells = &self.draw_cells;
+        if debug_enabled() { dbg(&format!("render cells={:?} {}x{}", cells.iter().map(|c| c.0.clone()).collect::<Vec<_>>(), w, h)); }
+        if let Some(buf) = rasterize_tip(w, h, cfg, cells) {
             let n = (w * h * 4) as usize;
             std::ptr::copy_nonoverlapping(buf.as_ptr(), self.dib_px as *mut u8, n);
         } else {
-            dbg(&format!("rasterize_tip failed {}x{}; skip ULW", w, h));
+            if debug_enabled() { dbg(&format!("rasterize_tip failed {}x{}; skip ULW", w, h)); }
             return false;
         }
         if std::env::var_os("IMTIP_DUMP").is_some() {
@@ -595,10 +616,10 @@ impl App {
         let ok = UpdateLayeredWindow(self.tip_hwnd, 0, std::ptr::null(), &sz, md, &ptsrc, 0, &blend, ULW_ALPHA);
         SelectObject(md, oldsel);
         if ok == 0 {
-            dbg(&format!("ULW failed lasterr={}", GetLastError()));
+            if debug_enabled() { dbg(&format!("ULW failed lasterr={}", GetLastError())); }
             false
         } else {
-            dbg(&format!("ULW ok {}x{}", w, h));
+            if debug_enabled() { dbg(&format!("ULW ok {}x{}", w, h)); }
             true
         }
     }
@@ -615,7 +636,16 @@ impl App {
         wr.left <= m.left+2 && wr.top <= m.top+2 && wr.right >= m.right-2 && wr.bottom >= m.bottom-2
     }
     unsafe fn poll(&mut self) {
-        let cfg = self.snap();
+        let mut cfg = self.poll_cfg_cache.take().unwrap_or_else(Config::default);
+        {
+            let shared = self.cfg.lock().unwrap();
+            if *shared != cfg { cfg = shared.clone(); }
+        }
+        self.poll_inner(&cfg);
+        // 归还后, 下一轮仍比较共享 Config 与此缓存, 可捕获轮询期间的命令更新。
+        self.poll_cfg_cache = Some(cfg);
+    }
+    unsafe fn poll_inner(&mut self, cfg: &Config) {
         // 轮询间隔变化时重设定时器
         if cfg.poll_interval != self.timer_interval {
             self.timer_interval = cfg.poll_interval;
@@ -659,7 +689,7 @@ impl App {
                     let lang = lang_id_of(focus);
                     (false, 1, lang, 0)
                 });
-                dbg(&format!("IME query unavailable; force hint with cached/default state {:?}", fallback));
+                if debug_enabled() { dbg(&format!("IME query unavailable; force hint with cached/default state {:?}", fallback)); }
                 fallback
             }
             None => return,
@@ -724,8 +754,9 @@ impl App {
                 self.pending_until = 0.0;
                 self.last_key = state_key;
                 self.last_caret = (caret.0, caret.1);
-                dbg(&format!("trigger key=({:#x},{},{},{},{}) caret=({},{}) pending={}",
+                if debug_enabled() { dbg(&format!("trigger key=({:#x},{},{},{},{}) caret=({},{}) pending={}",
                     focus as usize, is_cn, symbol, lang, caps, caret.0, caret.1, pending));
+                }
                 self.show_tip(caret, build_glyphs(is_cn, symbol, lang, caps, &cfg), &cfg);
                 self.show_until = t + cfg.timeout;
             } else if pending {
@@ -1036,15 +1067,16 @@ unsafe fn measure_text_ink(
         GdipDeleteBrush(brush);
         if st == 0 {
             let p = px as *const u8;
-            for y in 0..ch {
-                for x in 0..cw {
-                    let a = *p.offset(((y * cw + x) * 4 + 3) as isize);
-                    if a >= INK_ALPHA_THRESHOLD {
-                        ink = Some(match ink {
-                            None => (x, y, x, y),
-                            Some((l, t, r, b)) => (l.min(x), t.min(y), r.max(x), b.max(y)),
-                        });
-                    }
+            // 按 BGRA 像素块扫描, alpha 阈值与含边界包围盒语义保持一致。
+            for (idx, pixel) in std::slice::from_raw_parts(p, (cw * ch * 4) as usize).chunks_exact(4).enumerate() {
+                let x = (idx % cw as usize) as i32;
+                let y = (idx / cw as usize) as i32;
+                let a = pixel[3];
+                if a >= INK_ALPHA_THRESHOLD {
+                    ink = Some(match ink {
+                        None => (x, y, x, y),
+                        Some((l, t, r, b)) => (l.min(x), t.min(y), r.max(x), b.max(y)),
+                    });
                 }
             }
         }
@@ -1164,7 +1196,7 @@ pub unsafe fn rasterize_tip(w: i32, h: i32, cfg: &Config, cells: &[(String, (u8,
     GdipSetStringFormatFlags(sf, STRING_FORMAT_NOWRAP_NOCLIP);
     let mut gfont: *mut GpFont = std::ptr::null_mut();
     let font_status = GdipCreateFontFromDC(sdc, &mut gfont);
-    dbg(&format!("font create status={} null={} cells={} font_px={}", font_status, gfont.is_null(), cells.len(), font_px));
+    if debug_enabled() { dbg(&format!("font create status={} null={} cells={} font_px={}", font_status, gfont.is_null(), cells.len(), font_px)); }
     if font_status == 0 && !gfont.is_null() {
         let pad = (4.0 * scale).round() as i32 * SS;
         let cellw = (cfg.cell_w as f64 * scale).round() as i32 * SS;
@@ -1186,7 +1218,7 @@ pub unsafe fn rasterize_tip(w: i32, h: i32, cfg: &Config, cells: &[(String, (u8,
             let mst = GdipMeasureString(sg, tw.as_ptr(), (tw.len() as i32) - 1,
                 gfont, &probe, sf, &mut layout, &mut fitted, &mut nlines);
             if mst != 0 || layout.Width <= 0.0 {
-                dbg(&format!("measure empty text={:?} mst={} w={:.1}", text, mst, layout.Width));
+                if debug_enabled() { dbg(&format!("measure empty text={:?} mst={} w={:.1}", text, mst, layout.Width)); }
                 continue; // 空白字符: 不画, 也不占用布局
             }
             // 2) 量出真实字形包围盒; 超出单元格时等比缩小字体后重量(最多 2 轮)
@@ -1255,9 +1287,9 @@ pub unsafe fn rasterize_tip(w: i32, h: i32, cfg: &Config, cells: &[(String, (u8,
             if GdipCreateSolidFill(argb, &mut tb) == 0 {
                 let draw_status = GdipDrawString(sg, tw.as_ptr(), (tw.len() as i32) - 1, cell_font, &draw_rect, sf, tb);
                 GdipDeleteBrush(tb);
-                dbg(&format!("draw text={:?} status={} ink={:?} rect=({},{} {}x{}) shrunk={}",
+                if debug_enabled() { dbg(&format!("draw text={:?} status={} ink={:?} rect=({},{} {}x{}) shrunk={}",
                     text, draw_status, ink, draw_rect.X, draw_rect.Y, draw_rect.Width, draw_rect.Height,
-                    extra.is_some()));
+                    extra.is_some())); }
             } else {
                 dbg("GdipCreateSolidFill(text) failed");
             }
@@ -1269,7 +1301,7 @@ pub unsafe fn rasterize_tip(w: i32, h: i32, cfg: &Config, cells: &[(String, (u8,
         }
         GdipDeleteFont(gfont);
     } else {
-        dbg(&format!("font create failed status={} null={}", font_status, gfont.is_null()));
+        if debug_enabled() { dbg(&format!("font create failed status={} null={}", font_status, gfont.is_null())); }
     }
     GdipDeleteStringFormat(sf);
     SelectObject(sdc, soldf);
@@ -1314,15 +1346,14 @@ pub unsafe fn rasterize_tip(w: i32, h: i32, cfg: &Config, cells: &[(String, (u8,
     let mut out = vec![0u8; n];
     std::ptr::copy_nonoverlapping(tpx as *const u8, out.as_mut_ptr(), n);
     DeleteObject(tbm as HGDIOBJ);
-    let mut i: usize = 0;
-    while i < n {
-        let a = out[i + 3] as u32;
+    // 按 BGRA 像素块预乘, 整数运算与 alpha=255 快径保持原样。
+    for pixel in out.chunks_exact_mut(4) {
+        let a = pixel[3] as u32;
         if a < 255 {
-            out[i] = (out[i] as u32 * a / 255) as u8;
-            out[i + 1] = (out[i + 1] as u32 * a / 255) as u8;
-            out[i + 2] = (out[i + 2] as u32 * a / 255) as u8;
+            pixel[0] = (pixel[0] as u32 * a / 255) as u8;
+            pixel[1] = (pixel[1] as u32 * a / 255) as u8;
+            pixel[2] = (pixel[2] as u32 * a / 255) as u8;
         }
-        i += 4;
     }
     Some(out)
 }
@@ -1532,7 +1563,7 @@ unsafe fn run(cfg: Arc<Mutex<Config>>) {
     let mut gp_input: GdiplusStartupInput = std::mem::zeroed();
     gp_input.GdiplusVersion = 1;
     let rc = GdiplusStartup(&mut token, &gp_input, std::ptr::null_mut());
-    dbg(&format!("GdiplusStartup rc={}", rc));
+    if debug_enabled() { dbg(&format!("GdiplusStartup rc={}", rc)); }
 
     APP = Some(App::new(hinst, cfg));
     let cls = wstr("ImTipLiteMsg");
